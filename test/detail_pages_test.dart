@@ -353,6 +353,21 @@ class _CategoryOnlyClient extends XtreamClient {
   }
 }
 
+class _YearClient extends _CategoryOnlyClient {
+  @override
+  Future<List<VodStream>> vodStreams(String? categoryId) async => [
+    VodStream(
+      categoryId == 'one' ? 1 : 2,
+      categoryId == 'one' ? 'Old Film (1998)' : 'New Film (2025)',
+      '',
+      categoryId ?? '',
+      'mp4',
+      8,
+      categoryId == 'one' ? '200' : '100',
+    ),
+  ];
+}
+
 void main() {
   test('movie and series catalogs default to recently added', () {
     expect(catalogDefaultSort('movie'), 'recent');
@@ -995,6 +1010,44 @@ void main() {
   });
 
   testWidgets(
+    'returning from a clicked movie restores that scrolled grid tile',
+    (tester) async {
+      final client = _PagedClient();
+      addTearDown(client.close);
+      await pumpAt(
+        tester,
+        SearchScreen(client: client, initialSection: 'movie'),
+        const Size(1280, 800),
+      );
+      await waitFor(
+        tester,
+        () => find.byType(PosterCard).evaluate().isNotEmpty,
+      );
+      final grid = tester.widget<GridView>(find.byType(GridView)).controller!;
+      grid.jumpTo(700);
+      await tester.pumpAndSettle();
+      final viewport = tester.getRect(find.byType(GridView));
+      final target = find.byWidgetPredicate((widget) {
+        if (widget is! PosterCard) return false;
+        final box = widget.focusNode?.context?.findRenderObject() as RenderBox?;
+        if (box == null || !box.hasSize) return false;
+        final rect = box.localToGlobal(Offset.zero) & box.size;
+        return rect.top >= viewport.top && rect.bottom <= viewport.bottom;
+      }).first;
+      final tile = tester.widget<PosterCard>(target).focusNode!;
+      final offset = grid.offset;
+      await tester.tap(target);
+      await tester.pumpAndSettle();
+      expect(find.byType(MovieDetailScreen), findsOneWidget);
+      await tester.binding.handlePopRoute();
+      await tester.pumpAndSettle();
+      expect(tile.hasFocus, isTrue);
+      expect(grid.offset, closeTo(offset, 1));
+      await disposeUi(tester);
+    },
+  );
+
+  testWidgets(
     'reopening a previously scrolled category restores visible grid focus',
     (tester) async {
       DeviceProfile.isTelevision = true;
@@ -1035,6 +1088,8 @@ void main() {
       }
       final grid = tester.widget<GridView>(find.byType(GridView));
       expect(grid.controller!.offset, greaterThan(0));
+      final previousTile = FocusManager.instance.primaryFocus;
+      expect(previousTile?.debugLabel, isNot('Catalog tile 0'));
 
       await tester.sendKeyEvent(LogicalKeyboardKey.arrowLeft);
       await tester.pumpAndSettle();
@@ -1065,6 +1120,7 @@ void main() {
       );
 
       final focusedContext = FocusManager.instance.primaryFocus!.context!;
+      expect(FocusManager.instance.primaryFocus, same(previousTile));
       final focusedBox = focusedContext.findRenderObject()! as RenderBox;
       final gridBox = tester.renderObject<RenderBox>(find.byType(GridView));
       final focusedRect =
@@ -1163,6 +1219,88 @@ void main() {
       await disposeUi(tester);
     },
   );
+
+  testWidgets('a merged group reloads when its only visible member changes', (
+    tester,
+  ) async {
+    final client = _CategoryOnlyClient();
+    addTearDown(client.close);
+    final organization = CatalogOrganization()
+      ..merge('movie', ['one', 'two'], 'My group')
+      ..setHidden('movie', 'one', true);
+    await CatalogOrganizationStore.instance.save(client.creds, organization);
+    await pumpAt(
+      tester,
+      SearchScreen(client: client, initialSection: 'movie'),
+      const Size(1280, 800),
+    );
+    await waitFor(tester, () => find.text('Second Film').evaluate().isNotEmpty);
+    expect(
+      client.requestedCategories,
+      isNot(contains(startsWith('lumen-merge::'))),
+    );
+
+    organization
+      ..setHidden('movie', 'two', true)
+      ..setHidden('movie', 'one', false);
+    await CatalogOrganizationStore.instance.save(client.creds, organization);
+    await waitFor(tester, () => find.text('First Film').evaluate().isNotEmpty);
+    expect(find.text('Second Film'), findsNothing);
+    await disposeUi(tester);
+  });
+
+  testWidgets('Newest sorts merged movies by the year in their titles', (
+    tester,
+  ) async {
+    final client = _YearClient();
+    addTearDown(client.close);
+    await CatalogOrganizationStore.instance.save(
+      client.creds,
+      CatalogOrganization()..merge('movie', ['one', 'two'], 'My group'),
+    );
+    await pumpAt(
+      tester,
+      SearchScreen(client: client, initialSection: 'movie'),
+      const Size(1280, 800),
+    );
+    String firstTitle() =>
+        tester.widget<PosterCard>(find.byType(PosterCard).first).name;
+    await waitFor(tester, () => find.byType(PosterCard).evaluate().length == 2);
+    expect(firstTitle(), 'Old Film (1998)');
+    await tester.tap(find.text('Recently added'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Newest'));
+    await tester.pumpAndSettle();
+    expect(firstTitle(), 'New Film (2025)');
+    await disposeUi(tester);
+  });
+
+  testWidgets('opening a specific category survives slow provider metadata', (
+    tester,
+  ) async {
+    final client = _CacheClient();
+    addTearDown(client.close);
+    await pumpAt(
+      tester,
+      SearchScreen(
+        client: client,
+        initialSection: 'movie',
+        initialCategory: 'two',
+      ),
+      const Size(1280, 800),
+    );
+    client.categories.complete([
+      Category('one', 'First'),
+      Category('two', 'Second'),
+    ]);
+    client.streams.complete([VodStream(1, 'Visible', '', 'two', 'mp4', 8, '')]);
+    await waitFor(tester, () => find.text('Visible').evaluate().isNotEmpty);
+    expect(
+      tester.widget<GridView>(find.byType(GridView)).key.toString(),
+      contains(':two:'),
+    );
+    await disposeUi(tester);
+  });
 
   testWidgets('Movies browse appends a second page near the grid end', (
     tester,

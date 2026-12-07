@@ -1014,7 +1014,7 @@ class _FocusableTapState extends State<FocusableTap> {
                       boxShadow: lumenFocusShadows(accent),
                     )
                   : null,
-              child: widget.builder(context, _hover || visuallyFocused),
+              child: widget.builder(context, visuallyFocused),
             ),
           ),
         ),

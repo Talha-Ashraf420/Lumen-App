@@ -34,7 +34,7 @@ class _Res {
   final MediaRef? favoriteRef;
   final double rating;
   final bool live;
-  final VoidCallback onTap;
+  final void Function(FocusNode) onTap;
   final int liveStreamId;
   final String sourceLabel;
   _Res(
@@ -126,8 +126,15 @@ class SearchScreenState extends State<SearchScreen>
   (int, int)? _pendingSearchFocus;
   int _searchFocusRequestSerial = 0;
   Timer? _categorySelectionTimer;
+  int _categoryFocusSerial = 0;
   Timer? _queryTimer;
   int _lastGridIndex = 0;
+  final _gridBookmarks = <(String, String, String, String, String), int>{};
+  (String, String, String, String, String) get _gridLocation =>
+      (_section, _cat, _sourceScope, _sort, _q.trim());
+  int _visibleGridItems = 0;
+  (String, String, String, String, String)? _renderedGridLocation;
+  bool _initialCategoryChosen = false;
   int? _pendingGridFocus;
   int _gridFocusRequestSerial = 0;
   bool _gridFocusResumeScheduled = false;
@@ -267,9 +274,11 @@ class SearchScreenState extends State<SearchScreen>
       if (_browse &&
           _section == section &&
           widget.initialCategory == null &&
+          !_initialCategoryChosen &&
           _cat == 'all' &&
           _curCats.isNotEmpty) {
         _cat = _curCats.first.id;
+        _initialCategoryChosen = true;
       }
     });
   }
@@ -290,7 +299,9 @@ class SearchScreenState extends State<SearchScreen>
       _rawLiveCats,
       sourceScope: _sourceScope,
     );
-    if (_cat != 'all' && !_curCats.any((category) => category.id == _cat)) {
+    if (_curCatsReady &&
+        _cat != 'all' &&
+        !_curCats.any((category) => category.id == _cat)) {
       _cat = _browse && _curCats.isNotEmpty ? _curCats.first.id : 'all';
       _lastGridIndex = 0;
     }
@@ -385,11 +396,12 @@ class SearchScreenState extends State<SearchScreen>
   ) {
     if (categories.isEmpty) return;
     _categorySelectionTimer?.cancel();
+    final serial = ++_categoryFocusSerial;
     final index = requestedIndex.clamp(0, categories.length - 1).toInt();
     final node = _categoryFocusNode(categories[index].$1);
 
     void attempt(int remainingFrames) {
-      if (!mounted) return;
+      if (!mounted || serial != _categoryFocusSerial) return;
       final nodeContext = node.context;
       if (nodeContext != null && nodeContext.mounted && node.canRequestFocus) {
         // Re-enter through the category scope when focus comes from the
@@ -741,18 +753,27 @@ class SearchScreenState extends State<SearchScreen>
     _categorySelectionTimer?.cancel();
     if (_cat == id) return;
     final node = _categoryFocusNode(id);
-    _lastGridIndex = 0;
+    _gridBookmarks.remove(_gridLocation);
+    _gridBookmarks[_gridLocation] = _lastGridIndex;
+    if (_gridBookmarks.length > 64) {
+      _gridBookmarks.remove(_gridBookmarks.keys.first);
+    }
+    _pendingGridFocus = null;
+    _gridFocusRequestSerial++;
     // Preserve nearby pages, but abandon work for the category just left.
     setState(() {
       _cat = id;
+      _lastGridIndex = _gridBookmarks[_gridLocation] ?? 0;
       _cancelResultRequests();
       if (_recentPages.remove((_section, id))) _recentPages.add((_section, id));
       _trimInactivePages();
     });
-    if (!restoreCategoryFocus) return;
+    if (!restoreCategoryFocus || node.hasFocus) return;
     WidgetsBinding.instance.addPostFrameCallback((_) {
       final nodeContext = node.context;
       if (mounted &&
+          _cat == id &&
+          !_gridScope.hasFocus &&
           nodeContext != null &&
           nodeContext.mounted &&
           node.canRequestFocus) {
@@ -840,12 +861,22 @@ class SearchScreenState extends State<SearchScreen>
   }
 
   void _requestGridFocus(int requestedIndex) {
+    _categoryFocusSerial++;
     final requestSerial = ++_gridFocusRequestSerial;
-    if (_gridFocus.isEmpty || (_browse && !_has(_section, _cat))) {
+    if (_renderedGridLocation != _gridLocation ||
+        _gridFocus.isEmpty ||
+        (_browse && !_has(_section, _cat))) {
       _pendingGridFocus = requestedIndex;
       return;
     }
-    final target = requestedIndex.clamp(0, _gridFocus.length - 1).toInt();
+    if (_visibleGridItems == 0) return;
+    if (requestedIndex >= _visibleGridItems &&
+        (_hasMore[_pageKey(_section, _cat)] ?? false)) {
+      _pendingGridFocus = requestedIndex;
+      _loadNext(_section, _cat);
+      return;
+    }
+    final target = requestedIndex.clamp(0, _visibleGridItems - 1).toInt();
     _pendingGridFocus = target;
 
     void attempt(int remainingFrames) {
@@ -989,7 +1020,12 @@ class SearchScreenState extends State<SearchScreen>
     // let a broken full-screen TV keyboard steal navigation focus.
   }
 
-  String get _resultSignature => '${_q.trim()}\u0000$_sort';
+  String _resultSignature(String section, String cat) {
+    final signature = '${_q.trim()}\u0000$_sort';
+    if (!cat.startsWith('lumen-merge::')) return signature;
+    final members = _categoryFor(section, cat)?.effectiveMemberIds;
+    return '$signature\u0000${members?.join('\u0000') ?? ''}';
+  }
 
   bool _has(String section, String cat) {
     final pageKey = _pageKey(section, cat);
@@ -1000,13 +1036,13 @@ class SearchScreenState extends State<SearchScreen>
     };
     return contains &&
         !_stalePages.contains(pageKey) &&
-        _cacheSignatures[pageKey] == _resultSignature;
+        _cacheSignatures[pageKey] == _resultSignature(section, cat);
   }
 
   bool _canShowStale(String section, String cat) {
     final pageKey = _pageKey(section, cat);
     if (!_stalePages.contains(pageKey) ||
-        _cacheSignatures[pageKey] != _resultSignature) {
+        _cacheSignatures[pageKey] != _resultSignature(section, cat)) {
       return false;
     }
     return switch (section) {
@@ -1117,7 +1153,7 @@ class SearchScreenState extends State<SearchScreen>
 
   void _loadNext(String section, String cat) {
     final pageKey = _pageKey(section, cat);
-    final signature = _resultSignature;
+    final signature = _resultSignature(section, cat);
     if (_has(section, cat) && !(_hasMore[pageKey] ?? false)) return;
     final generation = _resultGeneration;
     final requestKey = '$generation:$pageKey';
@@ -1164,7 +1200,7 @@ class SearchScreenState extends State<SearchScreen>
       return;
     }
 
-    final categoryId = cat == 'all' ? null : cat;
+    final categoryId = cat == 'all' ? null : (memberIds.firstOrNull ?? cat);
     switch (section) {
       case 'movie':
         finish(
@@ -1332,12 +1368,17 @@ class SearchScreenState extends State<SearchScreen>
       case 'year':
         values.sort((a, b) {
           int date(dynamic value) => switch (value) {
-            VodStream item => mediaAddedValue(
-              _sort == 'year' ? item.name : item.added,
-            ),
-            Series item => mediaAddedValue(
-              item.releaseDate.isEmpty ? item.name : item.releaseDate,
-            ),
+            VodStream item =>
+              sort == 'year'
+                  ? int.tryParse(_year(item.name)) ?? 0
+                  : mediaAddedValue(item.added),
+            Series item =>
+              int.tryParse(
+                    _year(
+                      item.releaseDate.isEmpty ? item.name : item.releaseDate,
+                    ),
+                  ) ??
+                  0,
             _ => 0,
           };
           return date(b).compareTo(date(a));
@@ -1406,7 +1447,10 @@ class SearchScreenState extends State<SearchScreen>
     m.rating,
     _withSource(_year(m.name), m.sourceLabel),
     false,
-    () => _push(MovieDetailScreen(client: widget.client, movie: m)),
+    (node) => _push(
+      MovieDetailScreen(client: widget.client, movie: m),
+      launcher: node,
+    ),
   );
   _Res _ser(Series s) => _Res(
     s.name,
@@ -1417,13 +1461,14 @@ class SearchScreenState extends State<SearchScreen>
       s.sourceLabel,
     ),
     false,
-    () => _push(
+    (node) => _push(
       SeriesDetailScreen(
         client: widget.client,
         seriesId: s.seriesId,
         title: s.name,
         preview: s,
       ),
+      launcher: node,
     ),
   );
   MediaRef _liveRef(LiveStream s) {
@@ -1477,8 +1522,9 @@ class SearchScreenState extends State<SearchScreen>
     );
   }
 
-  Future<void> _push(Widget w) async {
-    await pushWithFocusReturn(context, w);
+  Future<void> _push(Widget w, {FocusNode? launcher}) async {
+    _categorySelectionTimer?.cancel();
+    await pushWithFocusReturn(context, w, launcher: launcher);
   }
 
   List<Category> get _curCats => switch (_section) {
@@ -2211,6 +2257,9 @@ class SearchScreenState extends State<SearchScreen>
           ),
           child: ListView.builder(
             controller: _categoryScroll,
+            key: PageStorageKey(
+              'categories:${widget.client.catalogScope}:$_section:$_sourceScope',
+            ),
             padding: const EdgeInsets.fromLTRB(12, 2, 12, 24),
             itemCount: cats.length + 1,
             itemBuilder: (context, index) {
@@ -2342,7 +2391,7 @@ class SearchScreenState extends State<SearchScreen>
               0,
               '',
               true,
-              () => PlaybackController.instance.open(livePlaylist, entry.key),
+              (_) => PlaybackController.instance.open(livePlaylist, entry.key),
               fallbackImage: entry.value.fallbackIcon,
               favoriteRef: _liveRef(entry.value),
               liveStreamId: entry.value.streamId,
@@ -2420,7 +2469,7 @@ class SearchScreenState extends State<SearchScreen>
               0,
               '',
               true,
-              () => PlaybackController.instance.open(pl, e.key),
+              (_) => PlaybackController.instance.open(pl, e.key),
               fallbackImage: e.value.fallbackIcon,
               favoriteRef: _liveRef(e.value),
               liveStreamId: e.value.streamId,
@@ -2451,6 +2500,8 @@ class SearchScreenState extends State<SearchScreen>
         final rowExtent = tileWidth / (live ? 0.70 : 0.66) + 20;
         _gridColumns = columns;
         _gridRowExtent = rowExtent;
+        _visibleGridItems = items.length;
+        _renderedGridLocation = _gridLocation;
         _ensureGridFocusNodes(items.length);
         _resumePendingGridFocus();
         return NotificationListener<ScrollNotification>(
@@ -2483,7 +2534,7 @@ class SearchScreenState extends State<SearchScreen>
                 controller: _gridScroll,
                 key: PageStorageKey(
                   'catalog:${widget.client.catalogScope}:'
-                  '$_section:$catId:$_sort:$q',
+                  '$_section:$_sourceScope:$catId:$_sort:$q',
                 ),
                 padding: pageInsets(
                   context,
@@ -2553,7 +2604,7 @@ class SearchScreenState extends State<SearchScreen>
                                 )
                               : null,
                           index: i,
-                          onTap: items[i].onTap,
+                          onTap: () => items[i].onTap(_gridFocus[i]),
                         )
                       : PosterCard(
                           focusNode: _gridFocus[i],
@@ -2572,7 +2623,7 @@ class SearchScreenState extends State<SearchScreen>
                           rating: items[i].rating,
                           subtitle: items[i].subtitle,
                           index: i,
-                          onTap: items[i].onTap,
+                          onTap: () => items[i].onTap(_gridFocus[i]),
                         );
                 },
               ),
@@ -2633,7 +2684,7 @@ class SearchScreenState extends State<SearchScreen>
                             )
                           : null,
                       index: i,
-                      onTap: items[i].onTap,
+                      onTap: () => items[i].onTap(focusNodes[i]),
                     )
                   : PosterCard(
                       focusNode: focusNodes[i],
@@ -2644,7 +2695,7 @@ class SearchScreenState extends State<SearchScreen>
                       rating: items[i].rating,
                       subtitle: items[i].subtitle,
                       index: i,
-                      onTap: items[i].onTap,
+                      onTap: () => items[i].onTap(focusNodes[i]),
                     ),
             ),
           ),

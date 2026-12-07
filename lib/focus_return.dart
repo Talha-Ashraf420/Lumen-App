@@ -5,8 +5,8 @@ import 'package:flutter/material.dart';
 class FocusReturnTarget {
   FocusNode? _target;
 
-  void capture() {
-    final node = FocusManager.instance.primaryFocus;
+  void capture([FocusNode? launcher]) {
+    final node = launcher ?? FocusManager.instance.primaryFocus;
     final nodeContext = node?.context;
     if (node != null && nodeContext != null && nodeContext.mounted) {
       _target = node;
@@ -41,9 +41,10 @@ class FocusReturnTarget {
 /// Pushes a detail surface while preserving its exact launching control.
 Future<T?> pushWithFocusReturn<T>(
   BuildContext context,
-  Widget destination,
-) async {
-  final focus = FocusReturnTarget()..capture();
+  Widget destination, {
+  FocusNode? launcher,
+}) async {
+  final focus = FocusReturnTarget()..capture(launcher);
   final result = await Navigator.of(
     context,
   ).push<T>(MaterialPageRoute(builder: (_) => destination));

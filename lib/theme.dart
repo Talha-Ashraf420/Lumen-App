@@ -3,8 +3,8 @@ import 'package:flutter/services.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'device_profile.dart';
 
-/// Remote/desktop focus is navigation feedback, not a touch selection state.
-bool get lumenShowsNavigationFocus => !DeviceProfile.isMobileApp;
+/// The remote navigation outline is specific to televisions.
+bool get lumenShowsNavigationFocus => DeviceProfile.isTelevision;
 
 // Lumen's "night cinema" system. The canvas stays neutral so artwork remains
 // the loudest thing on screen; the user-selected accent behaves like a small

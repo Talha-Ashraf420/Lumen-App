@@ -14,6 +14,37 @@ import 'package:lumen_tv/screens/shell.dart';
 import 'package:lumen_tv/xtream.dart';
 
 void main() {
+  testWidgets('remote focus outline follows TV mode while focus stays usable', (
+    tester,
+  ) async {
+    final previous = DeviceProfile.isTelevision;
+    addTearDown(() => DeviceProfile.isTelevision = previous);
+    final node = FocusNode();
+    addTearDown(node.dispose);
+    for (final television in [false, true]) {
+      DeviceProfile.isTelevision = television;
+      await tester.pumpWidget(
+        MaterialApp(
+          home: RemoteTap(
+            focusNode: node,
+            onTap: () {},
+            child: const Text('Play'),
+          ),
+        ),
+      );
+      node.requestFocus();
+      await tester.pumpAndSettle();
+      expect(node.hasFocus, isTrue);
+      final surface = tester.widget<AnimatedContainer>(
+        find.descendant(
+          of: find.byType(RemoteTap),
+          matching: find.byType(AnimatedContainer),
+        ),
+      );
+      expect(surface.foregroundDecoration != null, television);
+    }
+  });
+
   testWidgets('D-pad traverses RemoteTap controls and center activates', (
     tester,
   ) async {
