@@ -7,6 +7,7 @@ import 'package:lumen_tv/library.dart';
 import 'package:lumen_tv/models.dart';
 import 'package:lumen_tv/refresh.dart';
 import 'package:lumen_tv/screens/home_screen.dart';
+import 'package:lumen_tv/screens/search_screen.dart';
 import 'package:lumen_tv/theme.dart';
 import 'package:lumen_tv/widgets.dart';
 import 'package:lumen_tv/xtream.dart';
@@ -35,27 +36,51 @@ void main() {
     Library.instance.watched.clear();
   });
 
-  test('Home spotlight prefers a clean English movies category', () {
-    final categories = [
-      Category('awards', 'OSCAR WINNING MOVIES'),
-      Category('4k', 'ENGLISH (4K)'),
-      Category('cam', 'ENGLISH (2027) (CAM)'),
-      Category('fresh', 'ENGLISH FHD (2026)'),
-      Category('movies', 'English Movies'),
-    ];
-
-    expect(preferredEnglishMovieCategory(categories)?.id, 'movies');
-    expect(
-      preferredEnglishMovieCategory(
-        categories.where((c) => c.id != 'movies'),
-      )?.id,
-      'fresh',
-    );
-    expect(
-      preferredEnglishMovieCategory([Category('news', 'World News')]),
-      isNull,
-    );
+  test('spotlight ranks across categories and keeps films without artwork', () {
+    VodStream movie(int id, String title, String category, String added) =>
+        VodStream(id, title, '', category, 'mp4', 0, added);
+    final picks = homeSpotlightMovies([
+      movie(10, 'Replay (2022)', 'english', '100'),
+      movie(11, 'Newest film', 'other', '400'),
+      movie(12, 'Replay (2022) 4K', 'uhd', '200'),
+      movie(13, 'Replay (1990)', 'classic', ''),
+      movie(11, 'Newest film', 'latest', '400'),
+    ]);
+    expect(picks.map((m) => m.streamId), [11, 12, 13]);
   });
+
+  testWidgets(
+    'Browse all movies opens the full catalog sorted by recently added',
+    (tester) async {
+      tester.view.devicePixelRatio = 1;
+      tester.view.physicalSize = const Size(1280, 900);
+      addTearDown(tester.view.resetDevicePixelRatio);
+      addTearDown(tester.view.resetPhysicalSize);
+      final client = XtreamClient(XtreamCredentials.demoProfile);
+      addTearDown(client.close);
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: buildTheme(darkPalette),
+          home: Scaffold(
+            body: HomeScreen(client: client, onBrowse: () {}),
+          ),
+        ),
+      );
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 250));
+      final browse = find.text('Browse all movies');
+      await tester.ensureVisible(browse);
+      await tester.pumpAndSettle();
+      await tester.tap(browse);
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 500));
+      final catalog = tester.widget<SearchScreen>(find.byType(SearchScreen));
+      expect(catalog.initialSection, 'movie');
+      expect(catalog.initialCategory, 'all');
+      expect(find.text('Recently added'), findsWidgets);
+      await tester.pumpWidget(const SizedBox.shrink());
+    },
+  );
 
   testWidgets('spotlight stops rotating off-screen and resumes when visible', (
     tester,

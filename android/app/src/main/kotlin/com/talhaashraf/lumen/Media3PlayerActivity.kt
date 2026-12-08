@@ -48,6 +48,7 @@ import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.DefaultHttpDataSource
 import androidx.media3.datasource.DefaultDataSource
 import androidx.media3.datasource.HttpDataSource
+import androidx.media3.exoplayer.DecoderCounters
 import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
@@ -103,6 +104,7 @@ class Media3PlayerActivity : Activity() {
     }
 
     private lateinit var player: ExoPlayer
+    private val subtitleAppearance by lazy { TvSubtitleAppearance(this) }
     private lateinit var playerView: PlayerView
     private lateinit var root: FrameLayout
     private lateinit var videoHost: LinearLayout
@@ -178,6 +180,8 @@ class Media3PlayerActivity : Activity() {
     private var lastProgressAtMs = 0L
     private var lastPositionMs = 0L
     private var hasStarted = false
+    private val liveVideoHealth = LiveVideoHealth()
+    private var sampledDecoder: DecoderCounters? = null
     private var hasRenderedVideoFrame = false
     private var controlsVisible = false
     private var changingProgress = false
@@ -219,8 +223,6 @@ class Media3PlayerActivity : Activity() {
             // silent and users never see repeated connected/restored notices.
             open()
             if (splitActive) playSecondaryCurrent()
-            handler.post(watchdog)
-            handler.post(progressUpdater)
         }
     }
     private val defaultNetworkCallback = object : ConnectivityManager.NetworkCallback() {
@@ -284,7 +286,7 @@ class Media3PlayerActivity : Activity() {
             ::player.isInitialized &&
             player.playbackState == Player.STATE_BUFFERING
         ) {
-            bufferingBadge.text = pendingBufferMessage
+            if (bufferingBadge.text != pendingBufferMessage) bufferingBadge.text = pendingBufferMessage
             bufferingBadge.alpha = 1f
             bufferingBadge.visibility = View.VISIBLE
         }
@@ -309,7 +311,10 @@ class Media3PlayerActivity : Activity() {
                 if (player.isPlaying && position > lastPositionMs) {
                     markProgress(now, position)
                 }
-                if (
+                if (shouldResyncLiveVideo(now, position)) {
+                    TvPlaybackProbe.event(this@Media3PlayerActivity, "live_video_resync")
+                    open()
+                } else if (
                     player.isPlaying &&
                     !hasRenderedVideoFrame &&
                     openedAtMs > 0L &&
@@ -341,6 +346,26 @@ class Media3PlayerActivity : Activity() {
             }
             handler.postDelayed(this, WATCHDOG_INTERVAL_MS)
         }
+    }
+
+    private fun shouldResyncLiveVideo(now: Long, position: Long): Boolean {
+        if (!isLive || !isTelevisionDevice || splitActive || !player.isPlaying ||
+            !hasRenderedVideoFrame || player.videoFormat == null || player.audioFormat == null
+        ) {
+            liveVideoHealth.resetSamples()
+            return false
+        }
+        val counters = player.videoDecoderCounters
+        if (counters !== sampledDecoder) {
+            liveVideoHealth.resetSamples()
+            sampledDecoder = counters
+        }
+        if (counters == null) return false
+        counters.ensureUpdated()
+        return liveVideoHealth.needsReopen(LiveVideoHealth.Sample(
+            now, position, counters.renderedOutputBufferCount, counters.queuedInputBufferCount,
+            counters.videoFrameProcessingOffsetCount, counters.totalVideoFrameProcessingOffsetUs
+        ))
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -439,6 +464,7 @@ class Media3PlayerActivity : Activity() {
             isFocusable = true
             keepScreenOn = true
             setKeepContentOnPlayerReset(true)
+            if (isTelevisionDevice) subtitleAppearance.apply(subtitleView)
             setOnFocusChangeListener { _, focused ->
                 if (focused && splitActive) selectSplitPane(0)
             }
@@ -551,6 +577,7 @@ class Media3PlayerActivity : Activity() {
             }
 
             override fun onIsPlayingChanged(isPlaying: Boolean) {
+                if (!isPlaying) liveVideoHealth.resetSamples()
                 updateTransportUi()
                 if (isInBackground && isPlaying) {
                     pauseForBackground()
@@ -832,6 +859,7 @@ class Media3PlayerActivity : Activity() {
     }
 
     private fun buildBufferingBadge(): TextView = TextView(this).apply {
+        accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
         text = Media3PlaybackPolicy.bufferingLabel(isLive, reconnecting = false)
         textSize = 13f
         typeface = mediumTypeface
@@ -868,6 +896,7 @@ class Media3PlayerActivity : Activity() {
     }
 
     private fun buildSplitStatus(): TextView = TextView(this).apply {
+        accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
         text = "Connecting second stream…"
         textSize = 13f
         typeface = mediumTypeface
@@ -1030,6 +1059,7 @@ class Media3PlayerActivity : Activity() {
                 isFocusable = true
                 keepScreenOn = true
                 setKeepContentOnPlayerReset(true)
+                if (isTelevisionDevice) subtitleAppearance.apply(subtitleView)
                 setOnFocusChangeListener { _, focused ->
                     if (focused && splitActive) selectSplitPane(1)
                 }
@@ -1114,7 +1144,7 @@ class Media3PlayerActivity : Activity() {
 
     private fun showSecondaryStatus(message: String) {
         if (!::secondaryStatus.isInitialized) return
-        secondaryStatus.text = message
+        if (secondaryStatus.text != message) secondaryStatus.text = message
         secondaryStatus.visibility = View.VISIBLE
     }
 
@@ -1260,7 +1290,7 @@ class Media3PlayerActivity : Activity() {
         pendingBufferMessage = Media3PlaybackPolicy.bufferingLabel(isLive, reconnecting)
         handler.removeCallbacks(revealBufferingBadge)
         if (bufferingBadge.visibility == View.VISIBLE) {
-            bufferingBadge.text = pendingBufferMessage
+            if (bufferingBadge.text != pendingBufferMessage) bufferingBadge.text = pendingBufferMessage
         } else {
             handler.postDelayed(revealBufferingBadge, BUFFERING_BADGE_DELAY_MS)
         }
@@ -1398,7 +1428,7 @@ class Media3PlayerActivity : Activity() {
         }
         subtitleButton = toolButton("CC", "Subtitles", "Choose or add subtitles") {
             showSubtitleDialog()
-        }.apply { isEnabled = !isLive }
+        }.apply { isEnabled = isTelevisionDevice || !isLive }
         audioButton = toolButton("♪", "Audio", "Choose audio track") {
             showTrackDialog(C.TRACK_TYPE_AUDIO, "Audio", allowOff = false)
         }.apply { isEnabled = false }
@@ -2016,8 +2046,8 @@ class Media3PlayerActivity : Activity() {
         val audioCount = trackChoices(tracks, C.TRACK_TYPE_AUDIO).size
         val videoCount = trackChoices(tracks, C.TRACK_TYPE_VIDEO).size
         // Movies can always import a local subtitle, even when the stream has
-        // no embedded text tracks. Live keeps the button only for embedded CC.
-        subtitleButton.isEnabled = !isLive || subtitleCount > 0
+        // no embedded text tracks. TV also offers appearance settings here.
+        subtitleButton.isEnabled = isTelevisionDevice || !isLive || subtitleCount > 0
         audioButton.isEnabled = audioCount > 1
         qualityButton.isEnabled = videoCount > 1
         subtitleButton.text = if (externalSubtitleUri != null) {
@@ -2175,9 +2205,11 @@ class Media3PlayerActivity : Activity() {
         val selected = modes.indexOf(selectedResizeMode).coerceAtLeast(0)
         val favoriteKey = playlistFavoriteKeys.getOrNull(playlistIndex).orEmpty()
         val saved = playlistFavoriteStates.getOrNull(playlistIndex) == true
+        val canResync = isLive && !splitActive
         val labels = buildList {
             add(if (selected == 0) "✓  Fit to screen" else "Fit to screen")
             add(if (selected == 1) "✓  Fill screen" else "Fill screen")
+            if (canResync) add("Resync live channel")
             if (favoriteKey.isNotBlank()) {
                 add(if (saved) "♥  Remove from My List" else "♡  Add to My List")
             }
@@ -2188,6 +2220,8 @@ class Media3PlayerActivity : Activity() {
                 if (index < modes.size) {
                     selectedResizeMode = modes[index]
                     applyResizeModeToPlayerViews()
+                } else if (canResync && index == modes.size) {
+                    if (!retryScheduled && !terminalError) open()
                 } else {
                     playlistFavoriteStates[playlistIndex] = !saved
                     updateFavoriteUi()
@@ -2235,12 +2269,13 @@ class Media3PlayerActivity : Activity() {
     private fun showSubtitleDialog() {
         val choices = trackChoices(player.currentTracks, C.TRACK_TYPE_TEXT)
         val canAddFile = !isLive
-        if (choices.isEmpty() && !canAddFile) return
+        if (choices.isEmpty() && !canAddFile && !isTelevisionDevice) return
         handler.removeCallbacks(hideControls)
         val labels = buildList {
             add("Off")
             addAll(choices.map { it.label })
             if (canAddFile) add("＋  Add subtitle file…")
+            if (isTelevisionDevice) add("Subtitle appearance…")
         }.toTypedArray()
         val typeDisabled = player.trackSelectionParameters.disabledTrackTypes
             .contains(C.TRACK_TYPE_TEXT)
@@ -2252,11 +2287,26 @@ class Media3PlayerActivity : Activity() {
         } else {
             selectedChoice + 1
         }
+        var editingAppearance = false
         val dialog = AlertDialog.Builder(this)
             .setTitle("Subtitles")
             .setSingleChoiceItems(labels, selected) { activeDialog, itemIndex ->
                 when {
-                    canAddFile && itemIndex == labels.lastIndex -> {
+                    isTelevisionDevice && itemIndex == labels.lastIndex -> {
+                        editingAppearance = true
+                        activeDialog.dismiss()
+                        subtitleAppearance.show(
+                            onChanged = {
+                                subtitleAppearance.apply(playerView.subtitleView)
+                                subtitleAppearance.apply(secondaryPlayerView?.subtitleView)
+                            },
+                            onDismiss = {
+                                showControls()
+                                subtitleButton.post { subtitleButton.requestFocus() }
+                            }
+                        )
+                    }
+                    canAddFile && itemIndex == choices.size + 1 -> {
                         activeDialog.dismiss()
                         openSubtitlePicker()
                     }
@@ -2298,6 +2348,7 @@ class Media3PlayerActivity : Activity() {
             )
         }
         dialog.setOnDismissListener {
+            if (editingAppearance) return@setOnDismissListener
             updateTrackButtons()
             showControls()
             subtitleButton.post { subtitleButton.requestFocus() }
@@ -2758,6 +2809,7 @@ class Media3PlayerActivity : Activity() {
         TvPlaybackProbe.event(this, "prepare", if (usingAlternateSource) "alternate" else "primary")
         recordCurrentProgress()
         terminalError = false
+        liveVideoHealth.resetSamples()
         openedAtMs = SystemClock.elapsedRealtime()
         lastProgressAtMs = openedAtMs
         lastPositionMs = 0L
@@ -2770,7 +2822,9 @@ class Media3PlayerActivity : Activity() {
             savedPositionMs = playlistResumePositionsMs.getOrElse(playlistIndex) { 0L },
             sessionPositionMs = playlistProgressPositionsMs.getOrElse(playlistIndex) { 0L }
         )
-        player.setMediaItem(buildMediaItem(), resumePosition)
+        // A live HLS window can contain minutes of history. Position zero is
+        // its oldest segment; the default position follows the live broadcast.
+        player.setMediaItem(buildMediaItem(), if (isLive) C.TIME_UNSET else resumePosition)
         loadedPlaylistIndex = playlistIndex
         player.playWhenReady = true
         player.prepare()
@@ -2856,6 +2910,7 @@ class Media3PlayerActivity : Activity() {
     }
 
     private fun selectPreferredSource(index: Int) {
+        liveVideoHealth.newChannel()
         url = playlistUrls[index]
         alternateUrl = playlistAlternateUrls.getOrNull(index).orEmpty()
         usingAlternateSource = false

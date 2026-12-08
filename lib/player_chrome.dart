@@ -279,16 +279,46 @@ class PlayerSidePanel extends StatelessWidget {
   );
 }
 
+class PlayerControlsVisibility extends StatelessWidget {
+  const PlayerControlsVisibility({
+    super.key,
+    required this.visible,
+    required this.child,
+  });
+  final bool visible;
+  final Widget child;
+
+  @override
+  Widget build(BuildContext context) => AnimatedOpacity(
+    opacity: visible ? 1 : 0,
+    duration: lumenMotionDuration(context, const Duration(milliseconds: 180)),
+    child: ExcludeSemantics(
+      excluding: !visible,
+      child: ExcludeFocus(
+        excluding: !visible,
+        child: IgnorePointer(ignoring: !visible, child: child),
+      ),
+    ),
+  );
+}
+
 /// Status belongs below the measured header, never at a fixed screen offset.
 class PlayerHeaderLane extends StatelessWidget {
   const PlayerHeaderLane({
     super.key,
     required this.header,
     required this.status,
+    this.controlsVisible = true,
   });
   final Widget header;
   final Widget status;
+  final bool controlsVisible;
   @override
-  Widget build(BuildContext context) =>
-      Column(mainAxisSize: MainAxisSize.min, children: [header, status]);
+  Widget build(BuildContext context) => Column(
+    mainAxisSize: MainAxisSize.min,
+    children: [
+      PlayerControlsVisibility(visible: controlsVisible, child: header),
+      status,
+    ],
+  );
 }

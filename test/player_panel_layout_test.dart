@@ -64,21 +64,29 @@ void main() {
     tester,
   ) async {
     for (final height in [64.0, 130.0]) {
-      await tester.pumpWidget(
-        MaterialApp(
-          home: Align(
-            alignment: Alignment.topCenter,
-            child: PlayerHeaderLane(
-              header: SizedBox(key: const ValueKey('header'), height: height),
-              status: const SizedBox(key: ValueKey('status'), height: 44),
+      for (final visible in [true, false, true]) {
+        await tester.pumpWidget(
+          MaterialApp(
+            home: Align(
+              alignment: Alignment.topCenter,
+              child: PlayerHeaderLane(
+                controlsVisible: visible,
+                header: SizedBox(key: const ValueKey('header'), height: height),
+                status: const SizedBox(key: ValueKey('status'), height: 44),
+              ),
             ),
           ),
-        ),
-      );
-      expect(
-        tester.getTopLeft(find.byKey(const ValueKey('status'))).dy,
-        tester.getBottomLeft(find.byKey(const ValueKey('header'))).dy,
-      );
+        );
+        await tester.pumpAndSettle();
+        expect(
+          tester.widget<AnimatedOpacity>(find.byType(AnimatedOpacity)).opacity,
+          visible ? 1 : 0,
+        );
+        expect(
+          tester.getTopLeft(find.byKey(const ValueKey('status'))).dy,
+          tester.getBottomLeft(find.byKey(const ValueKey('header'))).dy,
+        );
+      }
     }
   });
 

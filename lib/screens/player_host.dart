@@ -20,6 +20,7 @@ import '../split.dart';
 import 'live_control_hub.dart';
 import 'split_picker.dart';
 import '../theme.dart';
+import '../tv_subtitle_style.dart';
 import '../widgets.dart';
 
 enum PlayerBackAction { closePanel, minimize }
@@ -266,6 +267,27 @@ class _PlayerHostState extends State<PlayerHost> {
   // subtitle appearance + sync
   double _subScale = 1.0;
   bool _subBg = false;
+  TvSubtitleStyle _tvSubs = const TvSubtitleStyle();
+  int _tvStyleRevision = 0;
+
+  Future<void> _loadTvSubtitleStyle() async {
+    final revision = ++_tvStyleRevision;
+    final style = await TvSubtitleStyle.load();
+    if (mounted && revision == _tvStyleRevision)
+      setState(() => _tvSubs = style);
+  }
+
+  void _updateTvSubtitleStyle({String? size, String? color, String? box}) {
+    _tvStyleRevision++;
+    final style = TvSubtitleStyle(
+      size: size ?? _tvSubs.size,
+      color: color ?? _tvSubs.color,
+      box: box ?? _tvSubs.box,
+    );
+    setState(() => _tvSubs = style);
+    unawaited(style.save());
+  }
+
   double _subDelay = 0;
   bool _subtitlesDisabled = false;
 
@@ -897,6 +919,7 @@ class _PlayerHostState extends State<PlayerHost> {
     // Only allow the OS to enter PiP when a video is actually loaded.
     Pip.instance.setAllowed(has && !DeviceProfile.isTelevision);
     if (has && itemUrl != _lastItemUrl) {
+      if (DeviceProfile.isTelevision) unawaited(_loadTvSubtitleStyle());
       _resetForItem();
       _scheduleHide();
       // PlayerHost is mounted in the app overlay before media exists, so its
@@ -1194,9 +1217,17 @@ class _PlayerHostState extends State<PlayerHost> {
                             ),
                             style: TextStyle(
                               height: 1.4,
-                              fontSize: 32.0 * _subScale,
-                              color: Colors.white,
-                              backgroundColor: _subBg
+                              fontSize:
+                                  32.0 *
+                                  (DeviceProfile.isTelevision
+                                      ? TvSubtitleStyle.sizes[_tvSubs.size]!
+                                      : _subScale),
+                              color: DeviceProfile.isTelevision
+                                  ? TvSubtitleStyle.colors[_tvSubs.color]
+                                  : Colors.white,
+                              backgroundColor: DeviceProfile.isTelevision
+                                  ? TvSubtitleStyle.backgrounds[_tvSubs.box]
+                                  : _subBg
                                   ? Colors.black54
                                   : Colors.transparent,
                               fontWeight: FontWeight.w600,
@@ -1256,32 +1287,7 @@ class _PlayerHostState extends State<PlayerHost> {
                 fit: StackFit.expand,
                 children: [
                   _hudOverlay(),
-                  AnimatedOpacity(
-                    opacity: _controls ? 1 : 0,
-                    duration: lumenMotionDuration(
-                      context,
-                      const Duration(milliseconds: 180),
-                    ),
-                    child: ExcludeFocus(
-                      excluding: !_controls,
-                      child: IgnorePointer(
-                        ignoring: !_controls,
-                        child: _overlay(),
-                      ),
-                    ),
-                  ),
-                  // Connecting, reconnecting, and ordinary buffering share one
-                  // status lane. Only one transient message can be visible.
-                  if (!_controls && _panelKind == null)
-                    Positioned(
-                      top: 0,
-                      left: 0,
-                      right: 0,
-                      child: SafeArea(
-                        bottom: false,
-                        child: _playbackStatusPill(),
-                      ),
-                    ),
+                  _overlay(),
                   // Terminal recovery stays above the complete bottom stack.
                   _recoveryOverlay(),
                   // Skip-intro / Up-next prompts (shown regardless of control chrome).
@@ -1307,7 +1313,8 @@ class _PlayerHostState extends State<PlayerHost> {
       );
       return Padding(
         padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 4),
-        child: IgnorePointer(
+        child: Semantics(
+          liveRegion: true,
           child: AnimatedSwitcher(
             duration: const Duration(milliseconds: 180),
             child: presentation != PlayerTransientStatus.none
@@ -2251,6 +2258,7 @@ class _PlayerHostState extends State<PlayerHost> {
         child: Column(
           children: [
             PlayerHeaderLane(
+              controlsVisible: _controls,
               header: _topBar(),
               status: _panelKind == null
                   ? _playbackStatusPill()
@@ -2261,7 +2269,10 @@ class _PlayerHostState extends State<PlayerHost> {
             // A floating centre cluster collided with seek/volume feedback and
             // obscured the picture on desktop. The bottom bar lays the controls
             // out in a stable order: transport, progress, then utility actions.
-            _bottomBar(showTransport: showTransport),
+            PlayerControlsVisibility(
+              visible: _controls,
+              child: _bottomBar(showTransport: showTransport),
+            ),
           ],
         ),
       ),
@@ -3704,17 +3715,41 @@ class _PlayerHostState extends State<PlayerHost> {
           );
         }),
         _settingLabel('Subtitle size'),
-        _chipRow([
-          ('S', _subScale == 0.8, () => setState(() => _subScale = 0.8)),
-          ('M', _subScale == 1.0, () => setState(() => _subScale = 1.0)),
-          ('L', _subScale == 1.25, () => setState(() => _subScale = 1.25)),
-          ('XL', _subScale == 1.6, () => setState(() => _subScale = 1.6)),
-          (
-            'Box ${_subBg ? 'on' : 'off'}',
-            _subBg,
-            () => setState(() => _subBg = !_subBg),
-          ),
-        ]),
+        if (DeviceProfile.isTelevision) ...[
+          _chipRow([
+            for (final size in TvSubtitleStyle.sizes.keys)
+              (
+                size,
+                size == _tvSubs.size,
+                () => _updateTvSubtitleStyle(size: size),
+              ),
+          ]),
+          _settingLabel('Subtitle text color'),
+          _chipRow([
+            for (final color in TvSubtitleStyle.colors.keys)
+              (
+                color,
+                color == _tvSubs.color,
+                () => _updateTvSubtitleStyle(color: color),
+              ),
+          ]),
+          _settingLabel('Subtitle background'),
+          _chipRow([
+            for (final box in TvSubtitleStyle.backgrounds.keys)
+              (box, box == _tvSubs.box, () => _updateTvSubtitleStyle(box: box)),
+          ]),
+        ] else
+          _chipRow([
+            ('S', _subScale == 0.8, () => setState(() => _subScale = 0.8)),
+            ('M', _subScale == 1.0, () => setState(() => _subScale = 1.0)),
+            ('L', _subScale == 1.25, () => setState(() => _subScale = 1.25)),
+            ('XL', _subScale == 1.6, () => setState(() => _subScale = 1.6)),
+            (
+              'Box ${_subBg ? 'on' : 'off'}',
+              _subBg,
+              () => setState(() => _subBg = !_subBg),
+            ),
+          ]),
         _settingLabel('Subtitle sync'),
         Padding(
           padding: const EdgeInsets.symmetric(horizontal: 16),

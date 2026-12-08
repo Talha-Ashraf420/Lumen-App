@@ -3,6 +3,7 @@ import 'package:flutter_animate/flutter_animate.dart';
 import 'package:flutter/services.dart';
 import 'dart:async';
 import '../catalog_cache.dart';
+import '../catalog_organization.dart';
 import '../device_profile.dart';
 import '../focus_return.dart';
 import '../home_config.dart';
@@ -16,52 +17,32 @@ import '../tmdb.dart';
 import '../widgets.dart';
 import '../xtream.dart';
 import 'movie_detail_screen.dart';
+import 'search_screen.dart';
 import 'series_detail_screen.dart';
 import 'customize_home_screen.dart';
 
 String _year(String s) => RegExp(r'(19|20)\d{2}').firstMatch(s)?.group(0) ?? '';
 
-/// Picks the provider's best English-film bucket for the Home spotlight.
-/// Xtream category names are provider-defined, so prefer an explicit
-/// "English movies" label, then a recent non-CAM English/FHD bucket, and use
-/// Hollywood only as a final synonym.
-Category? preferredEnglishMovieCategory(Iterable<Category> categories) {
-  Category? best;
-  var bestScore = 0;
-  for (final category in categories) {
-    final name = category.name.toLowerCase().replaceAll(
-      RegExp(r'[^a-z0-9]+'),
-      ' ',
-    );
-    final padded = ' $name ';
-    final isEnglish = padded.contains(' english ');
-    final isHollywood = padded.contains(' hollywood ');
-    if (!isEnglish && !isHollywood) continue;
-    if (padded.contains(' cam ') ||
-        padded.contains(' trailer ') ||
-        padded.contains(' series ') ||
-        padded.contains(' tv show ')) {
-      continue;
-    }
+const _spotlightSize = 8;
 
-    var score = isEnglish ? 700 : 400;
-    if (name.trim() == 'english movies') {
-      score += 1000;
-    } else if (name.contains('english movies')) {
-      score += 800;
-    }
-    if (padded.contains(' fhd ')) score += 30;
-    if (padded.contains(' 4k ') || padded.contains(' uhd ')) score += 20;
-    final years = RegExp(r'\b(20\d{2})\b').allMatches(name);
-    for (final match in years) {
-      score += (int.tryParse(match.group(1) ?? '') ?? 2000) - 2000;
-    }
-    if (score > bestScore) {
-      best = category;
-      bestScore = score;
-    }
-  }
-  return best;
+/// When the combined feed is sparse, sample recent categories across sources
+/// without scheduling a request for every category on Home.
+List<Category> _spotlightBuckets(List<Category> categories) {
+  final recentName = RegExp(
+    r'\b(latest|new|recent|premieres?|arrivals?)\b',
+    caseSensitive: false,
+  );
+  final ordered = [
+    ...categories.where((c) => recentName.hasMatch(c.name)),
+    ...categories.where((c) => !recentName.hasMatch(c.name)),
+  ];
+  final sources = <String>{};
+  final prioritized = {
+    for (final c in ordered)
+      if (sources.add(c.sourceScope)) c,
+    ...ordered,
+  };
+  return prioritized.take(3).toList();
 }
 
 /// Strip provider filename cruft from a title — year, quality tags, dots — so
@@ -84,6 +65,18 @@ String _clean(String s) {
   t = t.replaceAll(RegExp(r'\s{2,}'), ' ').trim();
   t = t.replaceAll(RegExp(r'[-|·•:]\s*$'), '').trim(); // trailing separators
   return t.isEmpty ? s : t;
+}
+
+List<VodStream> homeSpotlightMovies(Iterable<VodStream> candidates) {
+  final ids = <int>{};
+  final titles = <(String, String)>{};
+  return [
+    for (final m in moviesRecentlyAdded(candidates))
+      if (m.name.trim().isNotEmpty &&
+          ids.add(m.streamId) &&
+          titles.add((_clean(m.name).toLowerCase(), _year(m.name))))
+        m,
+  ].take(_spotlightSize).toList(growable: false);
 }
 
 class HomeScreen extends StatefulWidget {
@@ -126,6 +119,9 @@ class _HomeScreenState extends State<HomeScreen>
     _beginLoad();
     contentRefresh.addListener(_onRefresh);
     CatalogCache.instance.revision.addListener(_onCatalogRevision);
+    CatalogOrganizationStore.instance.revision.addListener(
+      _onHomeConfigChanged,
+    );
     HomeConfig.instance.addListener(_onHomeConfigChanged);
   }
 
@@ -134,6 +130,9 @@ class _HomeScreenState extends State<HomeScreen>
     _catalogRevisionDebounce?.cancel();
     contentRefresh.removeListener(_onRefresh);
     CatalogCache.instance.revision.removeListener(_onCatalogRevision);
+    CatalogOrganizationStore.instance.revision.removeListener(
+      _onHomeConfigChanged,
+    );
     HomeConfig.instance.removeListener(_onHomeConfigChanged);
     for (final node in [..._continueFocus.values, ..._channelFocus.values]) {
       node.dispose();
@@ -204,7 +203,13 @@ class _HomeScreenState extends State<HomeScreen>
           ? retainOnFailure(cache.live(client), 'live')
           : Future.value(<Category>[]),
     ]);
-    final [vod, series, live] = categoryLists;
+    final [rawVod, series, live] = categoryLists;
+    final organization = await CatalogOrganizationStore.instance.load(
+      client.creds,
+    );
+    final vod = rawVod
+        .where((c) => !organization.isHidden('movie', c.id))
+        .toList();
     final categories = {'movie': vod, 'series': series, 'live': live};
     final shelves = selected.isEmpty
         ? [
@@ -225,10 +230,48 @@ class _HomeScreenState extends State<HomeScreen>
     return _HomeData(vod, shelves, isCustom: selected.isNotEmpty);
   }
 
+  Future<List<VodStream>> _loadSpotlight(
+    XtreamClient client,
+    List<Category> categories,
+  ) async {
+    if (categories.isEmpty || !client.supportsMovieCatalog) return [];
+    final allowed = categories.map((c) => c.id).toSet();
+    final cache = CatalogCache.instance;
+    final latest = await cache.recentHomeMovies(client, limit: 64);
+    final picks = homeSpotlightMovies(
+      latest.where((item) => allowed.contains(item.categoryId)),
+    );
+    if (picks.length == _spotlightSize ||
+        !mounted ||
+        !identical(widget.client, client)) {
+      return picks;
+    }
+    final pages = await Future.wait([
+      for (final category in _spotlightBuckets(categories))
+        cache.vodPage(
+          client,
+          categoryId: category.id,
+          limit: 16,
+          sort: 'recent',
+        ),
+    ]);
+    return homeSpotlightMovies([
+      ...picks,
+      for (final page in pages)
+        ...page.items.where(
+          (item) =>
+              item.categoryId.isEmpty || allowed.contains(item.categoryId),
+        ),
+    ]);
+  }
+
   void _beginLoad() {
     final generation = ++_loadGeneration;
     _future = _loadHome().then((data) {
-      if (mounted && generation == _loadGeneration) _visibleData = data;
+      if (mounted && generation == _loadGeneration) {
+        data.spotlight = _loadSpotlight(widget.client, data.vodCats);
+        _visibleData = data;
+      }
       return data;
     });
   }
@@ -469,26 +512,10 @@ class _HomeScreenState extends State<HomeScreen>
         }
         final d = snap.data!;
         final c = widget.client;
-        final heroCat =
-            preferredEnglishMovieCategory(d.vodCats)?.id ??
-            (d.vodCats.isEmpty ? null : d.vodCats.first.id);
-        final primarySource = heroCat == null
-            ? Future.value(const <VodStream>[])
-            : CatalogCache.instance
-                  .vodPage(c, categoryId: heroCat, limit: 12, sort: 'recent')
-                  .then((page) => page.items)
-                  .catchError((_) => <VodStream>[]);
-        final heroFuture = primarySource.then((items) {
-          final ranked = moviesRecentlyAdded(
-            items.where((m) => m.icon.isNotEmpty),
-          );
-          return ranked.take(8).toList();
-        });
         final hero = _SpotlightHero(
-          key: ValueKey('hero:$heroCat'),
+          key: ValueKey((c, Object.hashAll(d.vodCats.map((cat) => cat.id)))),
           client: c,
-          future: heroFuture,
-          revision: _loadGeneration,
+          future: d.spotlight,
           onOpen: (m) => _push(MovieDetailScreen(client: c, movie: m)),
           entryFocusNode: widget.entryFocusNode,
         );
@@ -507,6 +534,30 @@ class _HomeScreenState extends State<HomeScreen>
             ? const <ShelfRef>[]
             : d.shelves;
 
+        final browseMovies = Align(
+          alignment: AlignmentDirectional.centerEnd,
+          child: Padding(
+            padding: pageInsets(context, top: 0, bottom: 0),
+            child: TextButton.icon(
+              onPressed: () => _push(
+                SearchScreen(
+                  client: c,
+                  initialSection: 'movie',
+                  initialCategory: 'all',
+                ),
+              ),
+              icon: const Icon(Icons.movie_outlined),
+              label: const Text('Browse all movies'),
+            ),
+          ),
+        );
+        final featured = Column(
+          children: [
+            hero,
+            if (c.supportsMovieCatalog && d.vodCats.isNotEmpty) browseMovies,
+          ],
+        );
+
         Widget shelfAt(int index) => _HomeShelf(
           key: ValueKey('home-shelf:${shelves[index].key}'),
           client: c,
@@ -521,7 +572,7 @@ class _HomeScreenState extends State<HomeScreen>
             color: accentInk,
             child: CustomScrollView(
               slivers: [
-                SliverToBoxAdapter(child: hero),
+                SliverToBoxAdapter(child: featured),
                 SliverToBoxAdapter(child: lastPlayed),
                 SliverToBoxAdapter(child: _homeStudio(shelves.length)),
                 SliverList.builder(
@@ -543,7 +594,7 @@ class _HomeScreenState extends State<HomeScreen>
             itemBuilder: (_, index) => switch (index) {
               0 => _searchBar(),
               1 => const SizedBox(height: 10),
-              2 => hero,
+              2 => featured,
               3 => lastPlayed,
               4 => _homeStudio(shelves.length),
               _ => shelfAt(index - 5),
@@ -632,6 +683,7 @@ class _HomeScreenState extends State<HomeScreen>
 }
 
 class _HomeData {
+  Future<List<VodStream>> spotlight = Future.value(const []);
   final List<Category> vodCats;
   final List<ShelfRef> shelves;
   final bool isCustom;
@@ -842,14 +894,12 @@ class _HomeShelfState extends State<_HomeShelf> {
 class _SpotlightHero extends StatefulWidget {
   final XtreamClient client;
   final Future<List<VodStream>> future;
-  final int revision;
   final void Function(VodStream) onOpen;
   final FocusNode? entryFocusNode;
   const _SpotlightHero({
     super.key,
     required this.client,
     required this.future,
-    required this.revision,
     required this.onOpen,
     this.entryFocusNode,
   });
@@ -864,7 +914,7 @@ class _SpotlightHeroState extends State<_SpotlightHero> {
   Timer? _timer;
   final Map<int, TmdbInfo?> _meta = {};
   final List<FocusNode> _railFocusNodes = List.generate(
-    8,
+    _spotlightSize,
     (index) => FocusNode(debugLabel: 'Home spotlight tile $index'),
   );
   int _request = 0;
@@ -878,7 +928,7 @@ class _SpotlightHeroState extends State<_SpotlightHero> {
   @override
   void didUpdateWidget(covariant _SpotlightHero oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (oldWidget.revision != widget.revision) _load(widget.future);
+    if (oldWidget.future != widget.future) _load(widget.future);
   }
 
   void _load(Future<List<VodStream>> future) {
@@ -898,7 +948,7 @@ class _SpotlightHeroState extends State<_SpotlightHero> {
           if (l.isNotEmpty) {
             // Enrich only what is visible. The next item loads when selected rather
             // than issuing two TMDB requests for every hero card at startup.
-            _fetchMeta(l.first);
+            _fetchMeta(l[_index]);
             _timer ??= Timer.periodic(
               const Duration(seconds: 8),
               (_) => _advance(),
@@ -1090,7 +1140,7 @@ class _SpotlightHeroState extends State<_SpotlightHero> {
           ),
           const SizedBox(height: 16),
           Text(
-            'FEATURED',
+            'RECENTLY ADDED',
             style: TextStyle(
               color: accentInk,
               fontSize: 11,
@@ -1248,6 +1298,7 @@ class _SpotlightHeroState extends State<_SpotlightHero> {
                   final img = (p != null && p.isNotEmpty) ? p : it.icon;
                   return _RailThumb(
                     image: img,
+                    label: _clean(it.name),
                     number: i + 1,
                     selected: i == _index,
                     focusNode: _railFocusNodes[i],
@@ -1362,7 +1413,10 @@ class _SpotlightHeroState extends State<_SpotlightHero> {
                       children: [
                         Container(width: 28, height: 2, color: accent),
                         const SizedBox(width: 10),
-                        Text('NOW IN FOCUS', style: kSection(color: accentInk)),
+                        Text(
+                          'RECENTLY ADDED',
+                          style: kSection(color: accentInk),
+                        ),
                         const SizedBox(width: 12),
                         Text(
                           '${(_index + 1).toString().padLeft(2, '0')} / ${_items.length.toString().padLeft(2, '0')}',

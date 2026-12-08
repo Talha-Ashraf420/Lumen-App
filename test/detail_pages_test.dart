@@ -718,13 +718,16 @@ void main() {
 
     expect(client.vodCategoryCalls, 1);
     await waitFor(tester, () => client.vodStreamCategories.isNotEmpty);
-    expect(client.vodStreamCategories, isNot(contains(null)));
+    await waitFor(tester, () => client.vodStreamCategories.contains(null));
     expect(client.vodStreamCategories.toSet(), contains('1'));
-    expect(client.vodStreamCategories.toSet().difference({'1', '2'}), isEmpty);
+    expect(
+      client.vodStreamCategories.toSet().difference({null, '1', '2'}),
+      isEmpty,
+    );
     expect(find.byType(HomeScreen), findsOneWidget);
     expect(find.text('Customize'), findsOneWidget);
     expect(find.text('Recently added'), findsNothing);
-    expect(find.text('Latest arrivals'), findsNothing);
+    expect(find.text('Browse all movies'), findsOneWidget);
     expect(tester.takeException(), isNull);
 
     expect(client.seriesCategoryCalls, 0);
@@ -758,7 +761,10 @@ void main() {
     expect(find.text('Drama'), findsOneWidget);
     expect(client.seriesStreamCategories, contains('3'));
     expect(client.liveCategoryCalls, 0);
-    expect(client.vodStreamCategories.toSet().difference({'1'}), isEmpty);
+    expect(
+      client.vodStreamCategories.toSet().difference({null, '1', '2'}),
+      isEmpty,
+    );
     expect(tester.takeException(), isNull);
     await disposeUi(tester);
   });

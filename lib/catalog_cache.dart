@@ -570,6 +570,46 @@ class CatalogCache {
     }
   }
 
+  /// Use the provider's all-movies feed for Home, but never start an import
+  /// of every category when a panel does not implement that feed.
+  Future<List<VodStream>> recentHomeMovies(
+    XtreamClient client, {
+    required int limit,
+  }) async {
+    _ensureOwner(client);
+    if (client.creds.isDemo) {
+      return (await vodPage(client, sort: 'recent', limit: limit)).items;
+    }
+    final scope = client.catalogScope;
+    final page = await _indexedCategoryPage<VodStream>(
+      client,
+      'movie',
+      '*',
+      memory: _vodStreams,
+      read: () =>
+          CatalogStore.instance.vodPage(scope, limit: limit, sort: 'recent'),
+      fetch: () => client.vodStreams(null),
+      write: (items, generation) => CatalogStore.instance.replaceVod(
+        scope,
+        '*',
+        items,
+        generation: generation,
+      ),
+      fallback: (items) => _memoryPage(
+        items,
+        offset: 0,
+        limit: limit,
+        query: '',
+        sort: 'recent',
+        name: (item) => item.name,
+        rating: (item) => item.rating,
+        recent: (item) => mediaAddedValue(item.added),
+        year: (item) => _yearValue(item.name),
+      ),
+    );
+    return page.items;
+  }
+
   Future<CatalogPage<VodStream>> vodPage(
     XtreamClient client, {
     String? categoryId,
