@@ -446,6 +446,9 @@ class Media3PlayerActivity : Activity() {
         }
 
         root = FrameLayout(this).apply {
+            // Transport controls are rebuilt from the player. Generated IDs may
+            // refer to different view types after Android recreates the process.
+            isSaveFromParentEnabled = false
             setBackgroundColor(Color.BLACK)
             keepScreenOn = true
         }

@@ -3,6 +3,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:lumen_tv/catalog_cache.dart';
+import 'package:lumen_tv/catalog_store.dart';
 import 'package:lumen_tv/downloads.dart';
 import 'package:lumen_tv/device_profile.dart';
 import 'package:lumen_tv/home_config.dart';
@@ -46,7 +47,7 @@ class _LiveOnlyClient extends XtreamClient {
       );
 
   @override
-  Future<List<Category>> liveCategories() async => [Category('live', 'News')];
+  Future<List<Category>> liveCategories() async => const [];
 }
 
 class _FullCatalogClient extends XtreamClient {
@@ -253,7 +254,7 @@ void main() {
     expect((await CatalogCache.instance.vod(second)).single.name, 'Account B');
   });
 
-  testWidgets('live-only M3U hides unavailable movie and series destinations', (
+  testWidgets('empty M3U playlist keeps Live and Guide accessible', (
     tester,
   ) async {
     debugDefaultTargetPlatformOverride = TargetPlatform.macOS;
@@ -263,11 +264,22 @@ void main() {
     addTearDown(tester.view.resetDevicePixelRatio);
     addTearDown(tester.view.resetPhysicalSize);
 
+    final client = _LiveOnlyClient();
+    addTearDown(client.close);
+    // Start with a settled empty response so the assertion checks the
+    // provider result as well as the initial navigation state.
+    await tester.runAsync(CatalogStore.instance.disableForWidgetTests);
+    final categories = CatalogCache.instance.live(client);
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 350));
+    await tester.pump(const Duration(milliseconds: 700));
+    expect(await categories, isEmpty);
+
     await tester.pumpWidget(
       MaterialApp(
         theme: buildTheme(darkPalette),
         home: HomeShell(
-          client: _LiveOnlyClient(),
+          client: client,
           onLogout: () async {},
           onSwitch: (_) {},
         ),

@@ -39,6 +39,10 @@ class MainActivity : FlutterActivity() {
     private var pendingSubtitleResult: MethodChannel.Result? = null
     private var pendingMedia3Result: MethodChannel.Result? = null
 
+    // Dart can start before the platform channels are ready on a cold TV.
+    override fun getDartEntrypointArgs(): List<String> =
+        listOf(if (isTelevision()) "android-tv" else "android-handheld")
+
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
         MethodChannel(flutterEngine.dartExecutor.binaryMessenger, tvProbeChannelName)

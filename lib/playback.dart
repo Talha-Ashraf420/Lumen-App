@@ -192,7 +192,13 @@ Map<String, String> streamingPropertiesForItem(
   TargetPlatform platform,
   PlayerItem item, {
   PlaybackMode? mode,
+  String? sourceUrl,
 }) {
+  final uri = Uri.tryParse((sourceUrl ?? item.url).trim());
+  final reconnectAtEof =
+      item.isLive &&
+      (uri?.scheme == 'http' || uri?.scheme == 'https') &&
+      (uri?.path.toLowerCase().endsWith('.ts') ?? false);
   final selectedMode = mode ?? PlaybackModeController.instance.mode.value;
   final ahead = PlaybackBufferPolicy.aheadFor(
     item.isLive,
@@ -211,11 +217,10 @@ Map<String, String> streamingPropertiesForItem(
     // every few seconds. These are stream-layer FFmpeg options (not demuxer
     // options): reconnecting at EOF lets mpv join those responses into one
     // continuous live session while the existing buffer keeps playing.
-    'stream-lavf-o': item.isLive
-        ? 'reconnect=1,reconnect_streamed=1,reconnect_at_eof=1,'
-              'reconnect_on_network_error=1,reconnect_delay_max=2'
-        : 'reconnect=1,reconnect_streamed=1,reconnect_at_eof=0,'
-              'reconnect_on_network_error=1,reconnect_delay_max=2',
+    // HLS must reach the end of each playlist to discover its segments.
+    'stream-lavf-o':
+        'reconnect=1,reconnect_streamed=1,reconnect_at_eof=${reconnectAtEof ? 1 : 0},'
+        'reconnect_on_network_error=1,reconnect_delay_max=2',
     if (platform == TargetPlatform.android) 'audio-delay': '0',
   };
 }
@@ -265,12 +270,17 @@ Future<void> configureStreamingPlayer(Player player) async {
   }
 }
 
-Future<void> configurePlayerForItem(Player player, PlayerItem item) async {
+Future<void> configurePlayerForItem(
+  Player player,
+  PlayerItem item, {
+  String? sourceUrl,
+}) async {
   final platform = player.platform;
   if (platform is! NativePlayer) return;
   for (final property in streamingPropertiesForItem(
     defaultTargetPlatform,
     item,
+    sourceUrl: sourceUrl,
   ).entries) {
     await platform.setProperty(property.key, property.value);
   }
@@ -820,7 +830,7 @@ class PlaybackController extends ChangeNotifier {
     try {
       await _nativeSetup;
       if (token != _openToken || player == null || item != target) return;
-      await configurePlayerForItem(player!, target);
+      await configurePlayerForItem(player!, target, sourceUrl: source);
       if (token != _openToken || player == null || item != target) return;
       await player!.open(mediaForPlayerItem(target, sourceUrl: source));
     } catch (error) {

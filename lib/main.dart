@@ -35,7 +35,7 @@ import 'screens/shell.dart';
 import 'screens/splash_screen.dart';
 import 'screens/viewer_picker_screen.dart';
 
-Future<void> main() async {
+Future<void> main(List<String> arguments) async {
   WidgetsFlutterBinding.ensureInitialized();
   final previousFlutterError = FlutterError.onError;
   FlutterError.onError = (details) {
@@ -57,7 +57,7 @@ Future<void> main() async {
     );
     return previousPlatformError?.call(error, stack) ?? false;
   };
-  await DeviceProfile.detect();
+  await DeviceProfile.detect(arguments);
   await Updater.instance.initialize();
   await NetworkPathMonitor.instance.initialize();
   AppDiagnostics.instance.record(

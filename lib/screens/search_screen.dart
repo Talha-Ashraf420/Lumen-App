@@ -395,6 +395,8 @@ class SearchScreenState extends State<SearchScreen>
     int requestedIndex,
   ) {
     if (categories.isEmpty) return;
+    _pendingGridFocus = null;
+    _gridFocusRequestSerial++;
     _categorySelectionTimer?.cancel();
     final serial = ++_categoryFocusSerial;
     final index = requestedIndex.clamp(0, categories.length - 1).toInt();
@@ -941,7 +943,7 @@ class SearchScreenState extends State<SearchScreen>
     if (key == LogicalKeyboardKey.arrowRight) {
       // Stay inside the grid at a row edge rather than allowing Flutter to
       // jump to an unrelated sidebar/header control.
-      if (column == columns - 1 || index + 1 >= itemCount) {
+      if (column == columns - 1) {
         return KeyEventResult.handled;
       }
       target = index + 1;
@@ -956,7 +958,6 @@ class SearchScreenState extends State<SearchScreen>
       }
       target = index - 1;
     } else if (key == LogicalKeyboardKey.arrowDown) {
-      if (index + columns >= itemCount) return KeyEventResult.handled;
       target = index + columns;
     } else if (key == LogicalKeyboardKey.arrowUp) {
       // Sort is the only deliberate exit above the first content row. This
@@ -971,6 +972,9 @@ class SearchScreenState extends State<SearchScreen>
       return KeyEventResult.ignored;
     }
 
+    if (target >= itemCount && !(_hasMore[_pageKey(_section, _cat)] ?? false)) {
+      return KeyEventResult.handled;
+    }
     _gridColumns = columns;
     _gridRowExtent = rowExtent;
     _requestGridFocus(target);
@@ -1159,13 +1163,17 @@ class SearchScreenState extends State<SearchScreen>
     final requestKey = '$generation:$pageKey';
     if (_inFlight.contains(requestKey)) return;
     _inFlight.add(requestKey);
-    final offset = !_has(section, cat)
-        ? 0
-        : switch (section) {
-            'movie' => _movieByCat[cat]?.length ?? 0,
-            'series' => _seriesByCat[cat]?.length ?? 0,
-            _ => _liveByCat[cat]?.length ?? 0,
-          };
+    final loadedCount = switch (section) {
+      'movie' => _movieByCat[cat]?.length ?? 0,
+      'series' => _seriesByCat[cat]?.length ?? 0,
+      _ => _liveByCat[cat]?.length ?? 0,
+    };
+    final offset = _has(section, cat) ? loadedCount : 0;
+    // A resume refresh replaces the loaded prefix. Shrinking it to page one
+    // would unmount the focused tile while returning from native playback.
+    final limit = _canShowStale(section, cat)
+        ? math.max(_pageSize, loadedCount)
+        : _pageSize;
 
     Future<void> finish(Future<void> Function() run) => run()
         .catchError(
@@ -1189,8 +1197,8 @@ class SearchScreenState extends State<SearchScreen>
           (values) => _storePage(
             section,
             cat,
-            values.skip(offset).take(_pageSize).toList(),
-            offset + _pageSize < values.length,
+            values.skip(offset).take(limit).toList(),
+            offset + limit < values.length,
             generation,
             offset,
             signature,
@@ -1209,7 +1217,7 @@ class SearchScreenState extends State<SearchScreen>
                 widget.client,
                 categoryId: categoryId,
                 offset: offset,
-                limit: _pageSize,
+                limit: limit,
                 query: _q.trim(),
                 sort: _sort,
                 request: _catalogRequest,
@@ -1233,7 +1241,7 @@ class SearchScreenState extends State<SearchScreen>
                 widget.client,
                 categoryId: categoryId,
                 offset: offset,
-                limit: _pageSize,
+                limit: limit,
                 query: _q.trim(),
                 sort: _sort,
                 request: _catalogRequest,
@@ -1257,7 +1265,7 @@ class SearchScreenState extends State<SearchScreen>
                 widget.client,
                 categoryId: categoryId,
                 offset: offset,
-                limit: _pageSize,
+                limit: limit,
                 query: _q.trim(),
                 sort: _sort,
                 request: _catalogRequest,
@@ -1397,6 +1405,31 @@ class SearchScreenState extends State<SearchScreen>
     String signature,
   ) {
     if (!mounted || generation != _resultGeneration) return;
+    // A provider refresh can reorder a page while the native player is open.
+    // The focus node identifies a grid slot, so follow the actual media ID.
+    int? restoredIndex;
+    if (offset == 0 &&
+        values.isNotEmpty &&
+        section == _section &&
+        cat == _cat &&
+        _gridScope.hasFocus &&
+        _canShowStale(section, cat)) {
+      final previous = switch (section) {
+        'movie' => _movieByCat[cat]!,
+        'series' => _seriesByCat[cat]!,
+        _ => _liveByCat[cat]!,
+      };
+      final visible = previous.where(_isVisibleItem).toList();
+      if (_lastGridIndex < visible.length) {
+        final focusedId = _mediaIdentity(visible[_lastGridIndex]);
+        final index = values
+            .cast<Object>()
+            .where(_isVisibleItem)
+            .toList()
+            .indexWhere((item) => _mediaIdentity(item) == focusedId);
+        if (index >= 0 && index != _lastGridIndex) restoredIndex = index;
+      }
+    }
     setState(() {
       final pageKey = _pageKey(section, cat);
       // A refresh may coincide with a brief provider/API outage or a database
@@ -1434,6 +1467,10 @@ class SearchScreenState extends State<SearchScreen>
       _recentPages.add((section, cat));
       _trimInactivePages();
     });
+    if (restoredIndex != null) {
+      _pendingGridFocus = restoredIndex;
+      _resumePendingGridFocus();
+    }
     if (section == 'live' && _epgEnabled) {
       final visible = _liveByCat[cat] ?? const <LiveStream>[];
       unawaited(_epg.primeVisible(visible.take(16)));
@@ -1564,6 +1601,13 @@ class SearchScreenState extends State<SearchScreen>
       _ => true,
     };
   }
+
+  (String, int) _mediaIdentity(Object item) => switch (item) {
+    VodStream v => (v.sourceScope, v.streamId),
+    Series v => (v.sourceScope, v.seriesId),
+    LiveStream v => (v.sourceScope, v.streamId),
+    _ => throw StateError('Unknown catalog item'),
+  };
 
   bool _isVisibleItem(Object item) {
     if (!_matchesSource(item)) return false;
@@ -2480,11 +2524,17 @@ class SearchScreenState extends State<SearchScreen>
     }
 
     if (!loaded && !showingStale) return GridLoading(channel: live);
+    final more = _hasMore[pageKey] ?? false;
+    if (items.isEmpty && more) {
+      // A page can consist entirely of hidden categories or another source.
+      // With no tiles there is no scroll event to request the next page.
+      _loadNext(_section, catId);
+      return GridLoading(channel: live);
+    }
     if (items.isEmpty) {
       return _empty(q.isEmpty ? 'Nothing here.' : 'No results for “$_q”.');
     }
 
-    final more = _hasMore[pageKey] ?? false;
     final showEpg = live && _epgEnabled;
     return LayoutBuilder(
       builder: (context, constraints) {

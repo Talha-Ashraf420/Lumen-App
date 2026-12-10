@@ -31,7 +31,7 @@ class DeviceProfile {
   /// cannot tell that their density needs normalising.
   static Size? televisionPanelSize;
 
-  static Future<void> detect() async {
+  static Future<void> detect(List<String> arguments) async {
     // Lets local/emulator builds exercise the real TV paths without changing
     // production detection. The flag is absent from shipping builds.
     if (_forceTelevisionForTesting) {
@@ -44,11 +44,15 @@ class DeviceProfile {
       return;
     }
     try {
-      isTelevision =
+      isTelevision = switch (arguments.firstOrNull) {
+        'android-tv' => true,
+        'android-handheld' => false,
+        _ =>
           await _channel
-              .invokeMethod<bool>('isTelevision')
-              .timeout(const Duration(milliseconds: 800)) ??
-          false;
+                  .invokeMethod<bool>('isTelevision')
+                  .timeout(const Duration(milliseconds: 800)) ??
+              false,
+      };
     } catch (_) {
       // Feature detection is an optimization, never a startup requirement.
       isTelevision = false;

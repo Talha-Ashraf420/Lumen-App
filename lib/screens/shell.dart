@@ -185,9 +185,8 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
     try {
       if (!widget.client.supportsMovieCatalog &&
           !widget.client.supportsSeriesCatalog) {
-        final live = await cache.live(widget.client, priority: true);
-        if (!mounted || generation != _capabilityLoad) return;
-        _setCapabilities(_CatalogCapabilities(live: live.isNotEmpty));
+        // Live remains a valid destination even when the playlist is empty
+        // or temporarily unavailable after returning from playback.
         return;
       }
       // Start the three light category requests together. CatalogCache keeps

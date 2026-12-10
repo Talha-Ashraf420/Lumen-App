@@ -306,6 +306,17 @@ void main() {
     expect(liveProperties['cache-secs'], '30');
     expect(liveProperties['cache-pause-wait'], '3');
     expect(liveProperties['stream-lavf-o'], contains('reconnect_at_eof=1'));
+    for (final url in [
+      'http://provider.example/live.M3U8?channel=3-5',
+      'https://provider.example/tune?id=101',
+    ]) {
+      final properties = streamingPropertiesForItem(
+        TargetPlatform.android,
+        live,
+        sourceUrl: url,
+      );
+      expect(properties['stream-lavf-o'], contains('reconnect_at_eof=0'));
+    }
     expect(vodProperties['cache-secs'], '90');
     expect(vodProperties['cache-pause-wait'], '15');
     expect(vodProperties['stream-lavf-o'], contains('reconnect_at_eof=0'));

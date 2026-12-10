@@ -14,6 +14,7 @@ import 'package:lumen_tv/refresh.dart';
 import 'package:lumen_tv/screens/home_screen.dart';
 import 'package:lumen_tv/screens/movie_detail_screen.dart';
 import 'package:lumen_tv/screens/search_screen.dart';
+import 'package:lumen_tv/screens/shell.dart';
 import 'package:lumen_tv/screens/series_detail_screen.dart';
 import 'package:lumen_tv/theme.dart';
 import 'package:lumen_tv/widgets.dart';
@@ -264,6 +265,8 @@ class _PagedLiveClient extends XtreamClient {
         ),
       );
 
+  bool reorder = false;
+
   @override
   Future<List<Category>> liveCategories() async => [
     Category('channels', 'Many channels'),
@@ -271,14 +274,31 @@ class _PagedLiveClient extends XtreamClient {
 
   @override
   Future<List<LiveStream>> liveStreams(String? categoryId) async =>
-      List.generate(
-        120,
-        (index) => LiveStream(
-          index + 1,
-          'Channel ${(index + 1).toString().padLeft(3, '0')}',
+      List.generate(120, (index) {
+        final id = (index + (reorder ? 5 : 0)) % 120 + 1;
+        return LiveStream(
+          id,
+          'Channel ${id.toString().padLeft(3, '0')}',
           '',
           'channels',
-        ),
+        );
+      });
+}
+
+class _FilteredLiveClient extends XtreamClient {
+  _FilteredLiveClient() : super(XtreamCredentials.demoProfile);
+
+  @override
+  Future<List<Category>> liveCategories() async => [
+    Category('a', 'Hidden group'),
+    Category('b', 'Visible group'),
+  ];
+
+  @override
+  Future<List<LiveStream>> liveStreams(String? categoryId) async =>
+      List.generate(
+        100,
+        (i) => LiveStream(i + 1, 'Station ${1000 + i}', '', i < 96 ? 'a' : 'b'),
       );
 }
 
@@ -1308,6 +1328,96 @@ void main() {
     await disposeUi(tester);
   });
 
+  testWidgets('All channels finds visible stations beyond hidden pages', (
+    tester,
+  ) async {
+    final client = _FilteredLiveClient();
+    addTearDown(client.close);
+    await CatalogOrganizationStore.instance.save(
+      client.creds,
+      CatalogOrganization()..setHidden('live', 'a', true),
+    );
+    await pumpAt(
+      tester,
+      SearchScreen(
+        client: client,
+        initialSection: 'live',
+        initialCategory: 'all',
+      ),
+      const Size(1280, 800),
+    );
+    await waitFor(
+      tester,
+      () => find.text('Station 1096').evaluate().isNotEmpty,
+    );
+    expect(find.text('Station 1000'), findsNothing);
+    expect(find.text('Nothing here.'), findsNothing);
+    await disposeUi(tester);
+  });
+
+  testWidgets('TV keeps the focused channel on resume and after tab switches', (
+    tester,
+  ) async {
+    DeviceProfile.isTelevision = true;
+    addTearDown(() => DeviceProfile.isTelevision = false);
+    final client = _FilteredLiveClient();
+    addTearDown(client.close);
+    await pumpAt(
+      tester,
+      HomeShell(client: client, onLogout: () async {}, onSwitch: (_) {}),
+      const Size(1280, 800),
+    );
+    Future<void> openTab(String name) async {
+      await tester.tap(find.byTooltip(name));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 400));
+    }
+
+    await openTab('Live');
+    await waitFor(tester, () => find.byType(ChannelCard).evaluate().isNotEmpty);
+    final catalog = tester.state<SearchScreenState>(find.byType(SearchScreen));
+    catalog.focusCatalogEntry();
+    await tester.pump();
+    await tester.sendKeyEvent(LogicalKeyboardKey.arrowRight);
+    await tester.pumpAndSettle();
+    for (var i = 0; i < 14; i++) {
+      await tester.sendKeyEvent(LogicalKeyboardKey.arrowDown);
+      await tester.pumpAndSettle();
+    }
+    final channel = FocusManager.instance.primaryFocus!;
+    final grid = tester.widget<GridView>(find.byType(GridView)).controller!;
+    final offset = grid.offset;
+    expect(offset, greaterThan(0));
+    expect(
+      int.parse(channel.debugLabel!.split(' ').last),
+      greaterThanOrEqualTo(48),
+    );
+    final before = contentRefresh.value;
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.paused);
+    // The shell measures real time while Android's native player is in front.
+    await tester.runAsync(
+      () => Future<void>.delayed(catalogResumeRefreshGrace),
+    );
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 400));
+    expect(contentRefresh.value, greaterThan(before));
+    expect(FocusManager.instance.primaryFocus, same(channel));
+    expect(grid.offset, closeTo(offset, 1));
+
+    for (final tab in ['Movies', 'Series', 'Live']) {
+      await openTab(tab);
+    }
+    catalog.focusCatalogEntry();
+    await tester.pump();
+    await tester.sendKeyEvent(LogicalKeyboardKey.arrowRight);
+    await tester.pumpAndSettle();
+    expect(FocusManager.instance.primaryFocus, same(channel));
+    expect(find.byType(ChannelCard), findsWidgets);
+    expect(tester.takeException(), isNull);
+    await disposeUi(tester);
+  });
+
   testWidgets('Movies browse appends a second page near the grid end', (
     tester,
   ) async {
@@ -1398,6 +1508,39 @@ void main() {
         startsWith('Catalog tile '),
       );
       expect(key.currentState!.debugLoadedResultCount, loadedBeforeRevision);
+
+      // Returning from long-running native playback triggers a full refresh.
+      // Keep the focused tile even when it is beyond the first page.
+      int focusedIndex() => int.parse(
+        FocusManager.instance.primaryFocus!.debugLabel!.split(' ').last,
+      );
+      while (focusedIndex() < 48) {
+        final previous = focusedIndex();
+        await tester.sendKeyEvent(LogicalKeyboardKey.arrowDown);
+        await tester.pumpAndSettle();
+        expect(focusedIndex(), greaterThan(previous));
+      }
+      final focus = FocusManager.instance.primaryFocus!;
+      final grid = tester.widget<GridView>(find.byType(GridView)).controller!;
+      final offset = grid.offset;
+      final loadedBeforeRefresh = key.currentState!.debugLoadedResultCount;
+      refreshContent();
+      for (var frame = 0; frame < 10; frame++) {
+        await tester.pump(const Duration(milliseconds: 50));
+      }
+      expect(key.currentState!.debugLoadedResultCount, loadedBeforeRefresh);
+      expect(FocusManager.instance.primaryFocus, same(focus));
+      expect(grid.offset, closeTo(offset, 1));
+      String focusedChannel() => tester
+          .widgetList<ChannelCard>(find.byType(ChannelCard))
+          .singleWhere((card) => card.focusNode?.hasPrimaryFocus ?? false)
+          .name;
+      final channel = focusedChannel();
+      client.reorder = true;
+      refreshContent();
+      await tester.pumpAndSettle();
+      expect(focusedChannel(), channel);
+
       expect(tester.takeException(), isNull);
       await disposeUi(tester);
     },
